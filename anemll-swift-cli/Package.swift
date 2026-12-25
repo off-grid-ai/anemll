@@ -19,6 +19,10 @@ let package = Package(
         .executable(
             name: "anemllcli_adv",
             targets: ["AnemllCLIAdv"]
+        ),
+        .executable(
+            name: "anemll-server",
+            targets: ["AnemllServer"]
         )
     ],
     dependencies: [
@@ -61,6 +65,11 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Transformers", package: "swift-transformers")
             ]
+        ),
+        .executableTarget(
+            name: "AnemllServer",
+            dependencies: ["AnemllCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]
-) 
+)
