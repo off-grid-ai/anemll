@@ -42,6 +42,7 @@ actor Engine {
     let tokenizer: Tokenizer
     let inference: InferenceManager
     let contextLength: Int
+    let thinkingTemplate: Bool
 
     init(meta: String) async throws {
         let config = try YAMLConfig.load(from: meta)
@@ -68,12 +69,18 @@ actor Engine {
             lmHeadChunkSizes: config.lmHeadChunkSizes
         )
         contextLength = config.contextLength
+        thinkingTemplate = prefix.contains("qwen")
     }
 
     // Runs one chat; onText gets each new piece of text as it is decoded.
-    func chat(_ messages: [Tokenizer.ChatMessage], maxTokens: Int, temperature: Float,
+    func chat(_ messages: [Tokenizer.ChatMessage], maxTokens: Int, temperature: Float, templateContext: [String: Any]? = nil,
               onText: @escaping @Sendable (String) -> Void) async throws -> (text: String, prompt: Int, completion: Int, stop: String) {
-        let tokens = tokenizer.applyChatTemplate(input: messages, addGenerationPrompt: true)
+        var tokens = tokenizer.applyChatTemplate(input: messages, addGenerationPrompt: true)
+        // swift-transformers cannot pass template variables (it throws "Not implemented"), so enable_thinking=false is
+        // written here as the Qwen3 template writes it: an empty think block after the assistant turn opens.
+        if templateContext?["enable_thinking"] as? Bool == false, thinkingTemplate {
+            tokens += tokenizer.tokenize("<think>\n\n</think>\n\n")
+        }
         let budget = max(1, min(maxTokens, contextLength - tokens.count))
         var seen: [Int] = []
         var sent = ""
@@ -195,7 +202,7 @@ final class Server: @unchecked Sendable {
             send(connection, status: 400, body: json(["error": ["message": "messages is required"]]))
             return
         }
-        var messages: [Tokenizer.ChatMessage] = raw.map { m in
+        let messages: [Tokenizer.ChatMessage] = raw.map { m in
             let content: String
             if let text = m["content"] as? String { content = text }
             else if let parts = m["content"] as? [[String: Any]] {
@@ -207,11 +214,9 @@ final class Server: @unchecked Sendable {
             default: return .user(content)
             }
         }
-        // Qwen3 turns thinking off with /no_think, which is what chat_template_kwargs.enable_thinking=false asks for.
-        if let kwargs = request["chat_template_kwargs"] as? [String: Any], kwargs["enable_thinking"] as? Bool == false,
-           let last = messages.last, last.role == "user" {
-            messages[messages.count - 1] = .user(last.content + " /no_think")
-        }
+        // chat_template_kwargs go to the model's own template, as Hugging Face and llama.cpp pass them
+        // (Qwen3's enable_thinking=false writes an empty <think></think> block, not a /no_think in the text).
+        let templateContext = request["chat_template_kwargs"] as? [String: Any]
         let maxTokens = (request["max_completion_tokens"] as? Int) ?? (request["max_tokens"] as? Int) ?? 512
         let temperature = Float((request["temperature"] as? Double) ?? 0.0)
         let stream = request["stream"] as? Bool ?? false
@@ -229,7 +234,7 @@ final class Server: @unchecked Sendable {
         }
         Task {
             do {
-                let result = try await engine.chat(messages, maxTokens: maxTokens, temperature: temperature) { piece in
+                let result = try await engine.chat(messages, maxTokens: maxTokens, temperature: temperature, templateContext: templateContext) { piece in
                     guard stream else { return }
                     event(["id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                            "choices": [["index": 0, "delta": ["content": piece], "finish_reason": NSNull()]]])
